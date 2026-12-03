@@ -121,7 +121,9 @@ def main():
     samp = train.sample(min(20000, len(train)), random_state=42)
     pred = season_model.predict(samp[FEATURE_COLS])
     fig, ax = plt.subplots(figsize=(5, 5))
-    ax.scatter(samp["units_sold"], pred, s=4, alpha=0.25, color="darkgreen")
+    hb = ax.hexbin(samp["units_sold"], pred, gridsize=60, cmap="Greens",
+                   mincnt=1, linewidths=0.2, edgecolors="white")
+    fig.colorbar(hb, ax=ax, label="count")
     lim = max(samp["units_sold"].max(), pred.max())
     ax.plot([0, lim], [0, lim], "r--", linewidth=1)
     ax.set_xlabel("actual units_sold")
@@ -193,24 +195,29 @@ def main():
     df_out, iso = fit_anomaly_detector(df)
     EFF["stage_times"]["anomaly"] = time.time() - t
 
-    truth = df_out["anomaly_label"].notna().astype(int).to_numpy()
     flag = df_out["anomaly_flag"].to_numpy()
-    p = precision_score(truth, flag, zero_division=0)
-    r = recall_score(truth, flag, zero_division=0)
-    f = f1_score(truth, flag, zero_division=0)
-    summary.append(("Anomaly (IsoForest)", p, r, f))
+    n_flag = int(flag.sum())
+    n_total = len(flag)
+    anomaly_pct = round(100 * n_flag / max(n_total, 1), 2)
+    print(f"  Anomaly (IsoForest)   → {n_flag}/{n_total} flagged "
+          f"({anomaly_pct}%)")
 
     fig, axes = plt.subplots(1, 2, figsize=(11, 4))
-    _confusion(axes[0], truth, flag, "Anomaly confusion matrix")
-    # anomaly score distribution by truth
+    axes[0].bar(["normal", "flagged"],
+                [n_total - n_flag, n_flag],
+                color=["steelblue", "darkorange"])
+    axes[0].set_ylabel("count")
+    axes[0].set_title(f"Anomaly flags ({100*n_flag/max(n_total,1):.2f}% flagged)")
+    # anomaly score distribution (unsupervised — no ground truth)
     scores = df_out["anomaly_score"].to_numpy()
-    axes[1].hist(scores[truth == 0], bins=60, alpha=0.6, label="normal")
-    axes[1].hist(scores[truth == 1], bins=60, alpha=0.6, label="flagged")
+    axes[1].hist(scores, bins=60, color="steelblue", alpha=0.7, edgecolor="white")
+    axes[1].axvline(np.percentile(scores, 1), color="red", linestyle="--",
+                    label="1st percentile cutoff")
     axes[1].set_xlabel("isolation-forest decision score")
     axes[1].set_ylabel("count")
-    axes[1].set_title("Anomaly score distribution")
+    axes[1].set_title("Anomaly score distribution (unsupervised)")
     axes[1].legend()
-    _save(fig, "05_anomaly_confusion_and_scores.png")
+    _save(fig, "05_anomaly_flags_and_scores.png")
 
     # ---------------- 5. Clustering ----------------
     print("[plot] clustering...")

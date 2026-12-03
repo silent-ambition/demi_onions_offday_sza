@@ -42,7 +42,7 @@ def classify_slow_dead(df, sku_flags_truth=None):
 
     # rule-based flag
     stats["dead_flag"] = (
-        (stats["avg_daily_sales"] < 1.5) & (stats["days_on_hand"] > 90)
+        (stats["avg_daily_sales"] < 1.5) & (stats["days_on_hand"] > 90) & (stats["avg_stock"] > 0) # Ignore items that just have 0 stock
     ).astype(int)
     stats["slow_flag"] = (
         (stats["avg_daily_sales"] < 5) & (stats["days_on_hand"] > 45)
@@ -76,27 +76,54 @@ def fit_stockout_classifier(df):
     return clf, scaler
 
 
-# ---------- 4. Anomaly detection (Isolation Forest) ----------
+# ---------- 4. Anomaly detection (Isolation Forest, unsupervised) ----------
 def fit_anomaly_detector(df):
+    # Purely unsupervised: sku_inventory_flags.csv holds SKU-level dead /
+    # stockout flags, not transaction-level anomalies, so we must not use it
+    # as a target. Instead we build statistical proxy features and let
+    # Isolation Forest surface statistical outliers.
     feats = ["units_sold", "stock_on_hand", "days_on_hand", "sales_z"]
-    data = df[feats].dropna()
+    data = df[feats].copy()
+
+    # ---- statistical proxy features (per-SKU robust z-scores) ----
+    g = data.groupby(df["sku_id"])
+    # median / MAD based modified z-score (robust to outliers themselves)
+    med = g.transform("median")
+    mad = g.transform(lambda s: np.median(np.abs(s - np.median(s)))).replace(0, np.nan)
+    data["sales_modz"] = 0.6745 * (data["units_sold"] - med["units_sold"]) / mad["units_sold"]
+    data["stock_modz"] = 0.6745 * (data["stock_on_hand"] - med["stock_on_hand"]) / mad["stock_on_hand"]
+
+    # IQR-based outlier score per SKU
+    q1 = g.transform(lambda s: s.quantile(0.25))
+    q3 = g.transform(lambda s: s.quantile(0.75))
+    iqr = (q3 - q1).replace(0, np.nan)
+    data["sales_iqr_score"] = np.maximum(
+        (q1["units_sold"] - 1.5 * iqr["units_sold"] - data["units_sold"]),
+        (data["units_sold"] - (q3["units_sold"] + 1.5 * iqr["units_sold"])),
+    ).clip(lower=0)
+    data["stock_iqr_score"] = np.maximum(
+        (q1["stock_on_hand"] - 1.5 * iqr["stock_on_hand"] - data["stock_on_hand"]),
+        (data["stock_on_hand"] - (q3["stock_on_hand"] + 1.5 * iqr["stock_on_hand"])),
+    ).clip(lower=0)
+
+    proxy_cols = ["sales_z", "stock_modz", "sales_modz", "sales_iqr_score", "stock_iqr_score"]
+    model_data = data[proxy_cols].replace([np.inf, -np.inf], np.nan).dropna()
 
     iso = IsolationForest(
-        n_estimators=100, contamination=0.01,
-        max_samples=512, n_jobs=1, random_state=42,
+        n_estimators=200, contamination="auto",
+        max_samples="auto", n_jobs=1, random_state=42,
     )
-    iso.fit(data)
+    iso.fit(model_data)
 
-    df = df.loc[data.index].copy()
-    df["anomaly_score"] = iso.decision_function(data)
-    df["anomaly_flag"]  = (iso.predict(data) == -1).astype(int)
+    idx = model_data.index
+    df = df.loc[idx].copy()
+    df["anomaly_score"] = iso.decision_function(model_data)
+    df["anomaly_flag"] = (iso.predict(model_data) == -1).astype(int)
 
-    # validate against injected ground-truth labels (if present)
-    if "anomaly_label" in df.columns:
-        truth = df["anomaly_label"].notna().astype(int)
-        p = precision_score(truth, df["anomaly_flag"], zero_division=0)
-        r = recall_score(truth, df["anomaly_flag"], zero_division=0)
-        print(f"  Anomaly detection     → Precision: {p:.2f}  Recall: {r:.2f}")
+    n_flag = int(df["anomaly_flag"].sum())
+    n_total = len(df)
+    print(f"  Anomaly detection     → flagged {n_flag}/{n_total} "
+          f"({100 * n_flag / max(n_total, 1):.2f}%) as statistical outliers")
     return df, iso
 
 
